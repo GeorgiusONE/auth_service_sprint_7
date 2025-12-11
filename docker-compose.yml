@@ -1,0 +1,201 @@
+version: '3.8'
+
+services:
+  # PostgreSQL для Auth Service
+  auth-postgres:
+    image: postgres:15
+    container_name: auth-postgres
+    environment:
+      POSTGRES_DB: auth_db
+      POSTGRES_USER: auth_user
+      POSTGRES_PASSWORD: auth_password
+    volumes:
+      - auth_postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth_user -d auth_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # PostgreSQL для Movies
+  movies-postgres:
+    image: postgres:15
+    container_name: movies-postgres
+    environment:
+      POSTGRES_DB: movies_db
+      POSTGRES_USER: movies_user
+      POSTGRES_PASSWORD: movies_password
+    volumes:
+      - movies_postgres_data:/var/lib/postgresql/data
+      - ./movies_api/database_dump.sql:/docker-entrypoint-initdb.d/database_dump.sql
+    ports:
+      - "5433:5432"
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U movies_user -d movies_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis (общий для обоих сервисов)
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Elasticsearch для Movies API
+  elasticsearch:
+    image: elasticsearch:8.13.2
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    ports:
+      - "9200:9200"
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Jaeger для Distributed Tracing
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: jaeger
+    ports:
+      - "16686:16686"  # UI
+      - "6831:6831/udp"  # Agent (compact thrift protocol)
+      - "14268:14268"  # Collector HTTP
+      - "14250:14250"  # Collector gRPC
+    environment:
+      - COLLECTOR_ZIPKIN_HOST_PORT=:9411
+    networks:
+      - app-network
+
+  # Auth Service
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    container_name: auth-service
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      auth-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
+    networks:
+      - app-network
+    volumes:
+      - ./auth-service/fastapi_app:/app
+    working_dir: /app
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Movies API
+  movies-api:
+    build:
+      context: ./movies_api/docker/api
+      dockerfile: Dockerfile
+    container_name: movies-api
+    ports:
+      - "8001:8000"
+    env_file:
+      - .env
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      auth-service:
+        condition: service_started
+      jaeger:
+        condition: service_started
+    networks:
+      - app-network
+    volumes:
+      - ./movies_api/app:/app
+
+  # Django Admin для Movies
+  movies-admin:
+    build:
+      context: ./movies_api/docker/admin
+      dockerfile: Dockerfile
+    container_name: movies-admin
+    ports:
+      - "8002:8000"
+    env_file:
+      - .env
+    depends_on:
+      movies-postgres:
+        condition: service_healthy
+    networks:
+      - app-network
+    volumes:
+      - ./movies_api/movies_admin:/app
+
+  # ETL Service
+  etl-service:
+    build:
+      context: ./movies_api/docker/etl
+      dockerfile: Dockerfile
+    container_name: etl-service
+    env_file:
+      - .env
+    depends_on:
+      movies-postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - app-network
+    volumes:
+      - ./movies_api/etl_service:/app
+
+  # Nginx (опционально, для production)
+  nginx:
+    build:
+      context: ./movies_api/docker/nginx
+      dockerfile: Dockerfile
+    container_name: nginx
+    ports:
+      - "80:80"
+    depends_on:
+      - auth-service
+      - movies-api
+      - movies-admin
+    networks:
+      - app-network
+    volumes:
+      - ./movies_api/docker/nginx/conf.d:/etc/nginx/conf.d
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  auth_postgres_data:
+  movies_postgres_data:
+  elasticsearch_data:

@@ -1,0 +1,58 @@
+services:
+  test-api:
+    build:
+      context: ../../../..
+      dockerfile: docker/api/Dockerfile
+    working_dir: /opt/app
+    depends_on:
+      api:
+        condition: service_started
+      elastic_search:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env.test
+    entrypoint: ["sh", "-c", "pip install -r src/tests/functional/requirements.txt && export PYTHONPATH=/opt/app && python3 src/tests/functional/utils/wait_for_es.py && python3 src/tests/functional/utils/wait_for_redis.py && python3 -m pytest -W ignore::DeprecationWarning src/tests/functional/src"]
+    restart: no
+  api:
+    build:
+      context: ../../../..
+      dockerfile: docker/api/Dockerfile
+    ports:
+      - "8000:8000"
+    depends_on:
+      elastic_search:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    env_file:
+      - .env.test
+  elastic_search:
+    image: elasticsearch:8.6.2
+    ports:
+      - "9200:9200"
+    expose:
+      - "9200"
+    healthcheck:
+      test: curl -s http://elastic_search:9200 >/dev/null || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 50
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+
+  redis:
+    image: redis:7.0.5-alpine
+    hostname: redis
+    env_file:
+      - .env.test
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
