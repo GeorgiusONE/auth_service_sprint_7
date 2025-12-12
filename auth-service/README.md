@@ -127,7 +127,7 @@ docker-compose up -d
 # Посмотреть логи
 docker-compose logs -f auth-service
 
-# Применить миграции
+# База данных создается только через Alembic миграции
 docker-compose exec auth-service alembic upgrade head
 
 # Создать суперпользователя

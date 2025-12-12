@@ -57,11 +57,13 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
 
 async def init_db() -> None:
     """
-    Initialize database - create all tables.
-
+    Initialize database connection and verify connectivity.
     """
+    from sqlalchemy import text
+    
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+        # Just verify database connectivity
+        await conn.execute(text("SELECT 1"))
 
 
 async def close_db() -> None:
