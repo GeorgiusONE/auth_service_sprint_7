@@ -332,7 +332,7 @@ app.include_router(
     prefix="/api/v1/auth",
     tags=["OAuth"],
 )
-logger.info("OAuth router registered at /api/v1/auth/oauth/google")
+logger.info("OAuth router registered at /api/v1/auth/oauth/{provider}")
 
 
 # Root endpoint

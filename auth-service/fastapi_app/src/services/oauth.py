@@ -5,16 +5,14 @@ from datetime import datetime, timedelta
 from typing import Optional, Tuple
 from uuid import UUID
 
-from authlib.integrations.httpx_client import AsyncOAuth2Client
 from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from src.core.config import settings
 from src.core.exceptions import UserNotFoundError
-from src.models.entity import SocialAccount, User, UserRole
-from src.models.schemas import GoogleUserInfo
+from src.models.entity import SocialAccount, User
+from src.services.oauth_providers import OAuthProvider, OAuthUserInfo, get_provider
 
 logger = logging.getLogger(__name__)
 
@@ -33,37 +31,35 @@ class OAuthService:
         self.redis = redis
 
     async def get_authorization_url(
-        self, redirect_uri: str
+        self, provider_name: str, redirect_uri: str
     ) -> Tuple[str, str]:
-        """Generate Google OAuth authorization URL.
+        """Generate OAuth authorization URL for any provider.
 
         Args:
+            provider_name: OAuth provider name (e.g., 'google', 'facebook')
             redirect_uri: Callback URL for OAuth
 
         Returns:
             Tuple of (authorization_url, state)
         """
+        # Get provider
+        provider = get_provider(provider_name)
+        
         # Generate state for CSRF protection
         state = secrets.token_urlsafe(32)
 
         # Save state to Redis with TTL (5 minutes)
         await self.redis.setex(f"oauth:state:{state}", 300, "valid")
 
-        # Create OAuth client
-        client = AsyncOAuth2Client(
-            client_id=settings.google_client_id,
-            client_secret=settings.google_client_secret,
+        # Generate authorization URL using provider
+        authorization_url = await provider.create_authorization_url(
             redirect_uri=redirect_uri,
-        )
-
-        # Generate authorization URL
-        authorization_url, _ = client.create_authorization_url(
-            "https://accounts.google.com/o/oauth2/v2/auth",
-            scope="openid email profile",
             state=state,
         )
 
-        logger.info(f"Generated OAuth authorization URL with state: {state}")
+        logger.info(
+            f"Generated {provider_name} OAuth authorization URL with state: {state}"
+        )
 
         return authorization_url, state
 
@@ -87,63 +83,61 @@ class OAuthService:
         return False
 
     async def exchange_code_for_token(
-        self, code: str, redirect_uri: str
+        self, provider_name: str, code: str, redirect_uri: str
     ) -> dict:
         """Exchange authorization code for access token.
 
         Args:
-            code: Authorization code from Google
+            provider_name: OAuth provider name
+            code: Authorization code from provider
             redirect_uri: Callback URL (must match the one used in auth)
 
         Returns:
             Token dictionary with access_token, refresh_token, etc.
         """
-        client = AsyncOAuth2Client(
-            client_id=settings.google_client_id,
-            client_secret=settings.google_client_secret,
+        provider = get_provider(provider_name)
+        
+        token = await provider.exchange_code_for_token(
+            code=code,
             redirect_uri=redirect_uri,
         )
 
-        token = await client.fetch_token(
-            "https://oauth2.googleapis.com/token",
-            code=code,
+        logger.info(
+            f"Successfully exchanged code for access token: {provider_name}"
         )
-
-        logger.info("Successfully exchanged code for access token")
 
         return token
 
-    async def get_user_info(self, token: dict) -> GoogleUserInfo:
-        """Get user info from Google.
+    async def get_user_info(
+        self, provider_name: str, token: dict
+    ) -> OAuthUserInfo:
+        """Get user info from provider.
 
         Args:
+            provider_name: OAuth provider name
             token: Token dictionary with access_token
 
         Returns:
-            Google user information
+            User information from provider
         """
-        client = AsyncOAuth2Client(
-            client_id=settings.google_client_id,
-            client_secret=settings.google_client_secret,
-            token=token,
+        provider = get_provider(provider_name)
+        
+        user_info = await provider.get_user_info(token)
+
+        logger.info(
+            f"Retrieved user info from {provider_name}: {user_info.email}"
         )
 
-        resp = await client.get(
-            "https://www.googleapis.com/oauth2/v1/userinfo"
-        )
-        user_info = resp.json()
-
-        logger.info(f"Retrieved user info from Google: {user_info.get('email')}")
-
-        return GoogleUserInfo(**user_info)
+        return user_info
 
     async def find_or_create_user(
-        self, google_user_info: GoogleUserInfo, token: dict
+        self, provider_name: str, user_info: OAuthUserInfo, token: dict
     ) -> Tuple[User, bool]:
         """Find existing user or create new one.
 
         Args:
-            google_user_info: User information from Google
+            provider_name: OAuth provider name
+            user_info: User information from OAuth provider
             token: OAuth token dictionary
 
         Returns:
@@ -156,8 +150,8 @@ class OAuthService:
                 selectinload(SocialAccount.user).selectinload(User.user_roles)
             )
             .where(
-                SocialAccount.provider == "google",
-                SocialAccount.provider_user_id == google_user_info.id,
+                SocialAccount.provider == provider_name,
+                SocialAccount.provider_user_id == user_info.provider_user_id,
             )
         )
         result = await self.db.execute(stmt)
@@ -176,7 +170,7 @@ class OAuthService:
             await self.db.commit()
 
             logger.info(
-                f"Existing user logged in via Google: {user.login} "
+                f"Existing user logged in via {provider_name}: {user.login} "
                 f"(ID: {user.id})"
             )
 
@@ -186,7 +180,7 @@ class OAuthService:
         stmt = (
             select(User)
             .options(selectinload(User.user_roles))
-            .where(User.login == google_user_info.email)
+            .where(User.login == user_info.email)
         )
         result = await self.db.execute(stmt)
         user = result.scalar_one_or_none()
@@ -195,26 +189,26 @@ class OAuthService:
         if not user:
             # Create new user
             user = User(
-                login=google_user_info.email,
+                login=user_info.email,
                 password=secrets.token_urlsafe(32),  # Random password
-                first_name=google_user_info.given_name or "",
-                last_name=google_user_info.family_name or "",
+                first_name=user_info.given_name or "",
+                last_name=user_info.family_name or "",
             )
             self.db.add(user)
             await self.db.flush()
             is_new_user = True
 
             logger.info(
-                f"New user created via Google: {user.login} (ID: {user.id})"
+                f"New user created via {provider_name}: {user.login} (ID: {user.id})"
             )
 
         # Create social account
         expires_in = token.get("expires_in", 3600)
         new_social_account = SocialAccount(
             user_id=user.id,
-            provider="google",
-            provider_user_id=google_user_info.id,
-            email=google_user_info.email,
+            provider=provider_name,
+            provider_user_id=user_info.provider_user_id,
+            email=user_info.email,
             access_token=token.get("access_token"),
             refresh_token=token.get("refresh_token"),
             token_expires_at=datetime.utcnow() + timedelta(seconds=expires_in),
@@ -224,31 +218,32 @@ class OAuthService:
         await self.db.refresh(user)
 
         logger.info(
-            f"Google account linked to user: {user.login} (ID: {user.id})"
+            f"{provider_name} account linked to user: {user.login} (ID: {user.id})"
         )
 
         return user, is_new_user
 
     async def link_social_account(
-        self, user_id: UUID, google_user_info: GoogleUserInfo, token: dict
+        self, user_id: UUID, provider_name: str, user_info: OAuthUserInfo, token: dict
     ) -> SocialAccount:
-        """Link Google account to existing user.
+        """Link OAuth account to existing user.
 
         Args:
             user_id: User ID to link account to
-            google_user_info: User information from Google
+            provider_name: OAuth provider name
+            user_info: User information from OAuth provider
             token: OAuth token dictionary
 
         Returns:
             Created or updated social account
 
         Raises:
-            ValueError: If Google account is already linked to another user
+            ValueError: If OAuth account is already linked to another user
         """
         # Check if already linked
         stmt = select(SocialAccount).where(
-            SocialAccount.provider == "google",
-            SocialAccount.provider_user_id == google_user_info.id,
+            SocialAccount.provider == provider_name,
+            SocialAccount.provider_user_id == user_info.provider_user_id,
         )
         result = await self.db.execute(stmt)
         existing = result.scalar_one_or_none()
@@ -256,11 +251,11 @@ class OAuthService:
         if existing:
             if existing.user_id != user_id:
                 logger.warning(
-                    f"Attempt to link Google account already linked to "
-                    f"another user: {google_user_info.email}"
+                    f"Attempt to link {provider_name} account already linked to "
+                    f"another user: {user_info.email}"
                 )
                 raise ValueError(
-                    "This Google account is already linked to another user"
+                    f"This {provider_name} account is already linked to another user"
                 )
 
             # Update existing link
@@ -274,7 +269,7 @@ class OAuthService:
             await self.db.commit()
 
             logger.info(
-                f"Updated existing Google link for user: {user_id}"
+                f"Updated existing {provider_name} link for user: {user_id}"
             )
 
             return existing
@@ -283,9 +278,9 @@ class OAuthService:
         expires_in = token.get("expires_in", 3600)
         social_account = SocialAccount(
             user_id=user_id,
-            provider="google",
-            provider_user_id=google_user_info.id,
-            email=google_user_info.email,
+            provider=provider_name,
+            provider_user_id=user_info.provider_user_id,
+            email=user_info.email,
             access_token=token.get("access_token"),
             refresh_token=token.get("refresh_token"),
             token_expires_at=datetime.utcnow() + timedelta(seconds=expires_in),
@@ -293,7 +288,7 @@ class OAuthService:
         self.db.add(social_account)
         await self.db.commit()
 
-        logger.info(f"Google account linked to user: {user_id}")
+        logger.info(f"{provider_name} account linked to user: {user_id}")
 
         return social_account
 
